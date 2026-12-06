@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
 import os from 'node:os';
-import {ChatStore,CHAT_LIMITS,validateChatAttachments,chatModelMessages} from '../lib/chat.mjs';
+import {ChatStore,CHAT_LIMITS,validateChatAttachments,chatModelMessages,contextTokenBudget} from '../lib/chat.mjs';
 import {ModelGateway} from '../lib/models.mjs';
 
 const PNG='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMZkAAAAASUVORK5CYII=';
@@ -13,12 +13,13 @@ const request=(n,extra={})=>({requestId:`request-${n}`,providerId:'local',text:`
 const wait=async predicate=>{for(let i=0;i<300;i++){if(predicate())return;await new Promise(r=>setTimeout(r,10));}throw new Error('mock response did not finish');};
 
 async function fixture(t) {
-  const requests=[],controls={failure:false,delay:null};
+  const requests=[],controls={failure:false,delay:null,contextLimit:0};
   const server=http.createServer(async(req,res)=>{
     let raw='';for await(const chunk of req)raw+=chunk;
     const body=JSON.parse(raw);requests.push({path:req.url,body});
     if(controls.delay)await controls.delay;
     res.setHeader('Content-Type','application/json');
+    if(controls.contextLimit>0){controls.contextLimit--;res.statusCode=400;res.end(JSON.stringify({error:{message:"This model's maximum context length is 8192 tokens.",type:'invalid_request_error',code:'context_length_exceeded'}}));return;}
     if(controls.failure){res.statusCode=400;res.end(JSON.stringify({error:'invalid image or model secret-test-key'}));return;}
     res.end(JSON.stringify(req.url.endsWith('/messages')?{content:[{type:'text',text:`Claude 回复 ${requests.length}`}],usage:{input_tokens:40,output_tokens:10}}:{choices:[{message:{content:`模型回复 ${requests.length}`}}],usage:{prompt_tokens:40,completion_tokens:10}}));
   });
@@ -129,15 +130,44 @@ test('restart marks an unfinished response interrupted and does not resend autom
   assert.ok((await fs.readFile(path.join(runtime,'chats.json'),'utf8')).includes('interrupted'));
 });
 
-test('bounded context retains complete recent pairs, and failed turns are excluded',()=>{
+test('context budget follows the model window instead of a fixed message count',()=>{
   const messages=[];
-  for(let i=0;i<15;i++){messages.push({role:'user',requestId:`pair-${i}`,text:`需求 ${i}`,attachments:[]},{role:'assistant',requestId:`pair-${i}`,status:'completed',text:`回复 ${i}`});}
+  for(let i=0;i<15;i++){messages.push({role:'user',requestId:`pair-${i}`,text:`需求 ${i}`,attachments:[]},{role:'assistant',requestId:`pair-${i}`,status:'completed',text:`回复 ${i} `+'字'.repeat(300)});}
   messages.push({role:'user',requestId:'failed',text:'失败的提问',attachments:[]},{role:'assistant',requestId:'failed',status:'failed',text:''});
   const current={role:'user',requestId:'current',text:'继续',attachments:[]};
-  const result=chatModelMessages({messages},current,{type:'openai'});
-  assert.equal(result.contextTruncated,true);assert.ok(result.messages.length<=CHAT_LIMITS.contextMessages+1);
-  assert.equal(result.messages[1].role,'user');assert.equal(result.messages.at(-1).content,'继续');
-  assert.ok(!JSON.stringify(result.messages).includes('失败的提问'));
+  // 128k 云端窗口：过去只保留最近九轮，现在十五轮短对话全部带入。
+  const roomy=chatModelMessages({messages},current,{type:'openai',baseUrl:'https://api.example.test/v1',model:'mock'});
+  assert.equal(roomy.contextTruncated,false);
+  assert.equal(roomy.messages.filter(m=>m.role!=='system').length,31);
+  assert.ok(!JSON.stringify(roomy.messages).includes('失败的提问'));
+  // 小窗口：只保留最近的完整轮次，绝不切断某一轮，且不超过预算。
+  const tightProvider={type:'openai',baseUrl:'http://127.0.0.1:11434/v1',model:'mock',contextWindow:2000};
+  const tight=chatModelMessages({messages},current,tightProvider);
+  assert.equal(tight.contextTruncated,true);
+  assert.equal(tight.messages[1].role,'user');
+  assert.equal(tight.messages.at(-1).content,'继续');
+  assert.equal(tight.messages.length%2,0);
+  assert.ok(tight.estimatedTokens<=contextTokenBudget(tightProvider,4000));
+});
+
+test('provider context rejection shrinks the history and retries, bounded to two extra attempts',async t=>{
+  const {store,requests,controls,engine}=await fixture(t);
+  engine.state.config.providers[0].contextWindow=8000;
+  const chat=await store.create();
+  for(let i=1;i<=8;i++){await store.send(chat.id,request(`history-${i}`,{text:`第 ${i} 轮历史 `+'字'.repeat(600)}));await wait(()=>chat.status==='idle');}
+  requests.length=0;controls.contextLimit=1;
+  await store.send(chat.id,request('overflow',{text:'这次会不会超长'}));await wait(()=>chat.status==='idle');
+  assert.equal(requests.length,2,'上下文被拒后应自动收缩重发一次');
+  assert.ok(requests[1].body.messages.length<requests[0].body.messages.length,'重发时应带更少的历史');
+  assert.equal(chat.messages.at(-1).status,'completed');
+  assert.equal(chat.messages.at(-1).contextTruncated,true);
+
+  // 服务商持续拒绝时不再无限重试：首次 + 两次收缩，共三次请求后如实失败。
+  requests.length=0;controls.contextLimit=5;
+  await store.send(chat.id,request('still-too-long',{text:'再试一次'}));await wait(()=>chat.status==='idle');
+  assert.equal(requests.length,3);
+  assert.equal(chat.messages.at(-1).status,'failed');
+  assert.equal(chat.messages.at(-1).errorCode,'model_context_limit');
 });
 
 test('chat and turn limits preserve saved history; deletion frees a slot',async t=>{

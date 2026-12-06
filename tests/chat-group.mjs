@@ -3,7 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {ChatStore,CHAT_LIMITS,teamModelMessages,chatRuntimeContext} from '../lib/chat.mjs';
+import {ChatStore,CHAT_LIMITS,teamModelMessages,chatRuntimeContext,contextTokenBudget} from '../lib/chat.mjs';
 
 const wait=async predicate=>{for(let i=0;i<300;i++){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}throw new Error('Mock group did not settle');};
 const request=(suffix,extra={})=>({requestId:`group-request-${suffix}`,text:`团队讨论 ${suffix}`,attachments:[],recipientIds:['one','two'],summarize:false,...extra});
@@ -168,9 +168,13 @@ test('group attachments and skills are reused safely; context excludes incomplet
   const messages=[];
   for(let i=0;i<30;i++)messages.push({role:'user',requestId:`old-${i}`,text:'past',attachments:[]},{role:'assistant',requestId:`old-${i}`,providerId:'one',text:'a'.repeat(4000),status:'completed'});
   messages.push({role:'user',requestId:'broken',text:'bad turn'},{role:'assistant',requestId:'broken',text:'FAILED_ONLY',status:'failed'});
-  const context=teamModelMessages({messages},{role:'user',requestId:'current',text:'current',attachments:[]},{id:'one',name:'one',model:'mock',type:'openai'});
+  // 小窗口模型才能验证"按预算裁剪"；128k 缺省下这 30 轮应当完整保留。
+  const tightProvider={id:'one',name:'one',model:'mock',type:'openai',contextWindow:8000};
+  const context=teamModelMessages({messages},{role:'user',requestId:'current',text:'current',attachments:[]},tightProvider,{maxTokens:2000});
   assert.equal(context.contextTruncated,true);assert.ok(context.messages.length<=CHAT_LIMITS.contextMessages+1);assert.ok(!JSON.stringify(context.messages).includes('FAILED_ONLY'));
-  assert.ok(context.messages.filter(m=>m.role!=='system').reduce((sum,m)=>sum+String(m.content).length,0)<=CHAT_LIMITS.contextChars);
+  assert.ok(context.estimatedTokens<=contextTokenBudget(tightProvider,2000));
+  const roomy=teamModelMessages({messages},{role:'user',requestId:'current',text:'current',attachments:[]},{id:'one',name:'one',model:'mock',type:'openai',baseUrl:'https://api.example.test/v1'},{maxTokens:2000});
+  assert.equal(roomy.contextTruncated,false);assert.equal(roomy.messages.length,62);
 });
 
 test('every direct and legacy call knows current models, versions, effective roles and global lead',async t=>{
